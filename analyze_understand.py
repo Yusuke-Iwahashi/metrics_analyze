@@ -280,7 +280,7 @@ def build_report(
         if sarif_path is not None:
             document, repairs = load_lattix_sarif(sarif_path)
             report["sarif"] = summarize_lattix_sarif(
-                db, document, repairs, resolved_source_root, top
+                db, document, repairs, resolved_source_root, top, ranked_functions=ranked
             )
         return report
     finally:

@@ -149,6 +149,151 @@ class UnderstandReferenceTests(unittest.TestCase):
 
 
 class LattixSarifTests(unittest.TestCase):
+    @staticmethod
+    def impact_result(source: str, target: str) -> dict:
+        return {"level": "none", "locations": [
+            {"physicalLocation": {"artifactLocation": {
+                "uri": target, "description": {"text": "Used By"},
+            }}},
+            {"physicalLocation": {"artifactLocation": {
+                "uri": source, "description": {"text": "サブシステム"},
+            }}},
+        ]}
+
+    def test_impact_review_joins_all_functions_before_limiting_and_traces_paths(self) -> None:
+        document = {"runs": [
+            {"automationDetails": {"id": "影響(UsedBy)レポート 2 レベル"}, "results": [
+                self.impact_result("src/a.c", "src/c.c"),
+                self.impact_result("src/a.c", "src/c.c"),
+                self.impact_result("src/b.c", "src/c.c"),
+            ]},
+            {"automationDetails": {"id": "影響(UsedBy)レポート 1 レベル"}, "results": [
+                self.impact_result("src/root.h", "src/a.c"),
+                self.impact_result("src/root.h", "src/b.c"),
+            ]},
+        ]}
+        functions = [
+            {"path": "src/unrelated.c", "name": "other", "rank": 1, "score": 99, "high_priority": True},
+            {"path": "src/a.c", "name": "lower", "rank": 15, "score": 50, "high_priority": False},
+            {"path": "src/b.c", "name": "best_b", "rank": 3, "score": 90, "high_priority": True},
+            {"path": "src/a.c", "name": "best_a", "rank": 12, "score": 70, "high_priority": True},
+            {"path": "src/c.c", "name": "best_c", "rank": 20, "score": 40, "high_priority": False},
+        ]
+        original = json.dumps(functions)
+        summary = summarize_lattix_sarif(
+            None, document, 0, os.path.abspath("C:\\repo"), 1, functions
+        )
+        first, second = summary["impact_levels"]
+        self.assertEqual(first["review_files"][0]["path"], "src/b.c")
+        self.assertTrue(first["review_files_truncated"])
+        c = second["review_files"][0]
+        self.assertEqual(c["representative_function"]["name"], "best_c")
+        self.assertEqual(c["dependency_path_example"], ["src/root.h", "src/a.c", "src/c.c"])
+        self.assertEqual(c["dependency_path_status"], "complete_level_1_source_path")
+        self.assertEqual(c["direct_source_count"], 2)
+        self.assertEqual(second["review_files_without_complete_path"], 0)
+        self.assertEqual(json.dumps(functions), original)
+        full = summarize_lattix_sarif(
+            None, document, 0, os.path.abspath("C:\\repo"), 0, functions
+        )
+        a = next(x for x in full["impact_levels"][0]["review_files"] if x["path"] == "src/a.c")
+        self.assertEqual(a["scored_function_count"], 2)
+        self.assertEqual(a["high_priority_function_count"], 1)
+        self.assertEqual(a["representative_function"]["name"], "best_a")
+
+    def test_impact_review_marks_missing_functions_and_partial_paths(self) -> None:
+        document = {"runs": [{
+            "automationDetails": {"id": "影響(UsedBy)レポート 3 レベル"},
+            "results": [self.impact_result("src/b.c", "src/c.h")],
+        }]}
+        summary = summarize_lattix_sarif(
+            None, document, 0, os.path.abspath("C:\\repo"), 0, []
+        )
+        level = summary["impact_levels"][0]
+        item = level["review_files"][0]
+        self.assertIsNone(item["representative_function"])
+        self.assertEqual(item["function_matching_status"], "no_scorable_functions")
+        self.assertEqual(item["dependency_path_example"], ["src/b.c", "src/c.h"])
+        self.assertEqual(item["dependency_path_status"], "missing_previous_level_path")
+        self.assertEqual(level["review_files_without_complete_path"], 1)
+
+    def test_impact_review_does_not_guess_ambiguous_dependency_sources(self) -> None:
+        result = self.impact_result("src/a.h", "src/b.c")
+        result["locations"].append(self.impact_result("src/other.h", "src/b.c")["locations"][1])
+        document = {"runs": [{
+            "automationDetails": {"id": "影響(UsedBy)レポート 1 レベル"},
+            "results": [result],
+        }]}
+        summary = summarize_lattix_sarif(
+            None, document, 0, os.path.abspath("C:\\repo"), 0, []
+        )
+        level = summary["impact_levels"][0]
+        self.assertEqual(level["impacted_file_count"], 1)
+        self.assertEqual(level["results_without_resolved_dependency"], 1)
+        self.assertIsNone(level["review_files"][0]["dependency_path_example"])
+
+    def test_impact_levels_use_report_metadata_and_deduplicate_used_by_files(self) -> None:
+        def result(path: str) -> dict:
+            return {
+                "level": "none",
+                "locations": [
+                    {"physicalLocation": {"artifactLocation": {
+                        "uri": "src/source.h", "description": {"text": "サブシステム"}
+                    }}},
+                    {"physicalLocation": {"artifactLocation": {
+                        "uri": path, "description": {"text": "Used By"}
+                    }}},
+                ],
+            }
+
+        document = {"runs": [
+            {"automationDetails": {"id": "影響(UsedBy)レポート 2 レベル (1/10%)"},
+             "results": [result("src/b.c"), result("src/b.c")]},
+            {"automationDetails": {"id": "影響(UsedBy)レポート 1 レベル (2/20%)"},
+             "results": [result("src/a.c"), result("src/c.c")]},
+        ]}
+        summary = summarize_lattix_sarif(
+            None, document, 0, os.path.abspath("C:\\repo"), 1
+        )
+        self.assertEqual([x["impact_level"] for x in summary["impact_levels"]], [1, 2])
+        first, second = summary["impact_levels"]
+        self.assertEqual(first["result_count"], 2)
+        self.assertEqual(first["impacted_file_count"], 2)
+        self.assertEqual(first["impacted_files"], ["src/a.c"])
+        self.assertTrue(first["impacted_files_truncated"])
+        self.assertEqual(second["impacted_file_count"], 1)
+        self.assertEqual(second["impacted_files"], ["src/b.c"])
+        self.assertEqual(summary["findings"][0]["impact_level"], 2)
+        self.assertEqual(summary["findings"][0]["level"], "none")
+        self.assertEqual(summary["results_without_impact_level"], 0)
+
+    def test_impact_level_is_not_inferred_from_run_order(self) -> None:
+        document = {"runs": [
+            {"automationDetails": {"id": "Unknown impact report"},
+             "results": [{"locations": []}]},
+            {"results": [{"locations": []}]},
+        ]}
+        summary = summarize_lattix_sarif(
+            None, document, 0, os.path.abspath("C:\\repo"), 0
+        )
+        self.assertEqual(summary["impact_levels"], [])
+        self.assertEqual(summary["results_without_impact_level"], 2)
+        self.assertTrue(all(x["impact_level"] is None for x in summary["findings"]))
+
+    def test_impact_file_requires_resolved_used_by_role(self) -> None:
+        document = {"runs": [
+            {"automationDetails": {"id": "影響(UsedBy)レポート 1 レベル"},
+             "results": [{"locations": [
+                 {"physicalLocation": {"artifactLocation": {"uri": "src/a.c"}}}
+             ]}]}
+        ]}
+        summary = summarize_lattix_sarif(
+            None, document, 0, os.path.abspath("C:\\repo"), 0
+        )
+        self.assertEqual(summary["impact_levels"][0]["result_count"], 1)
+        self.assertEqual(summary["impact_levels"][0]["impacted_file_count"], 0)
+        self.assertEqual(summary["impact_levels"][0]["results_without_resolved_impacted_file"], 1)
+
     def test_repairs_only_invalid_underscore_escapes_in_strings(self) -> None:
         original = r'{"invalid":"a\_b","valid":"a\\_b"}'
         repaired, count = repair_lattix_underscore_escapes(original)
